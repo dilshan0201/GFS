@@ -85,14 +85,67 @@ def _openai_like(url, key, model, sysmsg, user, json_mode, extra_headers=None):
     return r.json()["choices"][0]["message"]["content"]
 
 
+_GEM_GOOD: dict = {}
+
+
+def _gem_post(key, model, sysmsg, user):
+    return requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                         headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                         json={"systemInstruction": {"parts": [{"text": sysmsg}]},
+                               "contents": [{"role": "user", "parts": [{"text": user}]}],
+                               "generationConfig": {"temperature": 0.8, "responseMimeType": "application/json"}}, timeout=120)
+
+
+def _gem_models(key):
+    """Ask Google which Flash models this key can use right now (names change often)."""
+    r = requests.get("https://generativelanguage.googleapis.com/v1beta/models", headers={"x-goog-api-key": key},
+                     params={"pageSize": 200}, timeout=30)
+    out = []
+    for m in r.json().get("models", []):
+        n = m["name"].split("/")[-1]
+        if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in n and \
+                not any(x in n for x in ("image", "tts", "live", "audio", "embedding", "robotics", "computer", "gemma")):
+            out.append(n)
+    out.sort(reverse=True)
+    out.sort(key=lambda n: (("preview" in n or "exp" in n), "lite" in n))
+    return out
+
+
 def _gemini(key, model, sysmsg, user):
-    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                      headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                      json={"systemInstruction": {"parts": [{"text": sysmsg}]},
-                            "contents": [{"role": "user", "parts": [{"text": user}]}],
-                            "generationConfig": {"temperature": 0.8, "responseMimeType": "application/json"}}, timeout=120)
-    if r.status_code != 200: raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
-    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    tried, last = [], ""
+    queue = [_GEM_GOOD.get(key), "gemini-flash-latest", model]
+    discovered = False
+    while queue:
+        m = queue.pop(0)
+        if not m or m in tried: continue
+        tried.append(m)
+        r = _gem_post(key, m, sysmsg, user)
+        if r.status_code == 200:
+            _GEM_GOOD[key] = m
+            return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        last = f"HTTP {r.status_code}: {r.text[:160]}"
+        if r.status_code in (401, 403) and "API key" in r.text: break
+        if not queue and not discovered:
+            discovered = True
+            try: queue = _gem_models(key)[:5]
+            except Exception as ex: last += f" | could not list models: {ex}"
+    raise RuntimeError(last or "Gemini failed")
+
+
+def _pollinations(sysmsg, user):
+    url = "https://text.pollinations.ai/openai"
+    try:
+        return _openai_like(url, None, "openai", sysmsg, user, False)
+    except Exception as first:
+        try:
+            names = [m["name"] if isinstance(m, dict) else m for m in requests.get("https://text.pollinations.ai/models", timeout=20).json()]
+        except Exception:
+            raise first
+        last = first
+        for n in names[:4]:
+            try: return _openai_like(url, None, n, sysmsg, user, False)
+            except Exception as ex: last = ex
+        raise last
 
 
 def providers(s: dict):
@@ -105,7 +158,7 @@ def providers(s: dict):
         out.append(("OpenRouter", lambda a, b: _openai_like("https://openrouter.ai/api/v1/chat/completions", s["openrouter_key"], s["openrouter_model"], a, b, False,
                                                             {"HTTP-Referer": "https://localhost", "X-Title": "Geo Fact Studio"})))
     if s.get("use_pollinations", True):
-        out.append(("Pollinations (no key)", lambda a, b: _openai_like("https://text.pollinations.ai/openai", None, "openai", a, b, False)))
+        out.append(("Pollinations (no key)", _pollinations))
     return out
 
 
