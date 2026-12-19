@@ -1,0 +1,47 @@
+name: Build Windows app
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Test the code before building
+        run: python -m core.selftest
+
+      - name: Build the app
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name GeoFactStudio
+          --add-data "data;data"
+          --collect-all customtkinter --collect-all edge_tts --collect-all imageio_ffmpeg --collect-all certifi
+          app.py
+
+      - name: Test the built app (the real .exe)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\GeoFactStudio\GeoFactStudio.exe" -ArgumentList "--selftest" -Wait -PassThru
+          Write-Host "exit code: $($p.ExitCode)"
+          Get-Content "$env:LOCALAPPDATA\GeoFactStudio\selftest.txt"
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path dist\GeoFactStudio -DestinationPath GeoFactStudio-Windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GeoFactStudio-Windows
+          path: GeoFactStudio-Windows.zip
